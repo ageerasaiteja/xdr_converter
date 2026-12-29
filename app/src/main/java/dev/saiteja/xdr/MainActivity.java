@@ -4,7 +4,6 @@ import android.Manifest;
 import android.app.*;
 import android.content.*;
 import android.content.pm.PackageManager;
-import android.database.Cursor;
 import android.graphics.Bitmap;
 import android.graphics.Color;
 import android.graphics.Typeface;
@@ -12,6 +11,9 @@ import android.graphics.drawable.GradientDrawable;
 import android.net.Uri;
 import android.os.Bundle;
 import android.provider.MediaStore;
+import dev.saiteja.xdr.LocalPhotos.Album;
+import dev.saiteja.xdr.PhotoSelection.Photo;
+import static dev.saiteja.xdr.PhotoSelection.LIMIT;
 import android.util.LruCache;
 import android.util.Size;
 import android.view.*;
@@ -21,32 +23,70 @@ import java.util.*;
 import java.util.concurrent.*;
 
 public class MainActivity extends Activity {
-    private static final int READ=10, LOCATION=11, WRITE=12, RESTORE=13, EXPORT=14;
-    private static final int LIMIT=20, GREEN=0xff17654c, INK=0xff1b2922, MUTED=0xff5e6c64, BG=0xfff4f5f2;
+    private static final int READ=10, LOCATION=11, WRITE=12, RESTORE=13, EXPORT=14, PICK=15, RESTORE_LOCATION=16;
+    private static final int GREEN=0xff17654c, INK=0xff1b2922, MUTED=0xff5e6c64, BG=0xfff4f5f2;
     private final ExecutorService worker=Executors.newSingleThreadExecutor(), thumbs=Executors.newFixedThreadPool(2);
     private final LruCache<String,Bitmap> cache=new LruCache<String,Bitmap>(14*1024*1024){
         protected int sizeOf(String k,Bitmap b){return b.getAllocationByteCount();}
     };
-    private final ArrayList<Photo> photos=new ArrayList<>();
-    private final LinkedHashSet<Uri> selected=new LinkedHashSet<>();
+    private final PhotoSelection selected = new PhotoSelection();
+    private LocalPhotos localPhotos;
+    private AppUpdates updates;
     private List<Photo> batch=Collections.emptyList();
     private TextView selectionLabel,status,strengthLabel;
-    private Button convert,access,recovery,clear;
+    private Button convert,access,albums,recovery,clear,checkUpdates;
     private GridView grid; private ProgressBar progress;
     private Switch auto; private SeekBar strength;
     private GalleryAdapter adapter; private SafeReplace safe;
     private boolean busy=false; private File recoveryTarget;
     private boolean batchAuto; private double batchStrength;
-    static class Photo { final Uri uri;final String name; Photo(Uri u,String n){uri=u;name=n;} }
 
     @Override public void onCreate(Bundle saved){
-        super.onCreate(saved);safe=new SafeReplace(this);buildUI();
+        super.onCreate(saved);
+        safe = new SafeReplace(this);
+        localPhotos = new LocalPhotos(this);
+        updates = new AppUpdates(this);
+        buildUI();
         if(saved!=null){String r=saved.getString("recovery");if(r!=null)recoveryTarget=new File(r);}
-        loadPhotos();
+        if(saved!=null){
+            ArrayList<String> uris=saved.getStringArrayList("selectedUris");
+            ArrayList<String> names=saved.getStringArrayList("selectedNames");
+            ArrayList<String> previews=saved.getStringArrayList("selectedPreviews");
+            if(uris!=null && names!=null && previews!=null
+                    && uris.size()==names.size() && uris.size()==previews.size()){
+                for(int i=0;i<uris.size() && i<LIMIT;i++){
+                    selected.add(new Photo(uris.get(i),names.get(i),previews.get(i)));
+                }
+            }
+            auto.setChecked(saved.getBoolean("auto",true));strength.setProgress(saved.getInt("strength",10));
+        }
+        selectionChanged();
     }
     @Override protected void onSaveInstanceState(Bundle b){
         if(recoveryTarget!=null)b.putString("recovery",recoveryTarget.getAbsolutePath());
+        ArrayList<String> uris=new ArrayList<>(),names=new ArrayList<>(),previews=new ArrayList<>();
+        for(Photo p:selected.photos()){
+            uris.add(p.imageUri());
+            names.add(p.name());
+            previews.add(p.previewUri());
+        }
+        b.putStringArrayList("selectedPreviews",previews);
+        b.putStringArrayList("selectedUris",uris);b.putStringArrayList("selectedNames",names);
+        b.putBoolean("auto",auto.isChecked());b.putInt("strength",strength.getProgress());
         super.onSaveInstanceState(b);
+    }
+    @Override public void onWindowFocusChanged(boolean focused){
+        super.onWindowFocusChanged(focused);
+        if(focused && updates!=null && !busy)updates.onFocus();
+    }
+    @Override protected void onDestroy(){
+        updates.close();
+        thumbs.shutdownNow();
+        worker.shutdown();
+        super.onDestroy();
+    }
+    boolean canUpdate(){
+        return !busy && !isFinishing() && !isDestroyed() && hasWindowFocus() && safe.pending().length==0;
     }
     private int dp(float x){return (int)(x*getResources().getDisplayMetrics().density+.5f);}
     private TextView text(String s,int sp,int color,boolean bold){
@@ -66,17 +106,45 @@ public class MainActivity extends Activity {
             v.setPadding(dp(16)+i.left,dp(12)+i.top,dp(16)+i.right,dp(12)+i.bottom);return insets;
         });
         setContentView(root);
-        root.addView(text("XDR Photo Converter",25,INK,true));
-        root.addView(text("Select JPEG photos to convert in place.",14,MUTED,false));
-        LinearLayout actions=new LinearLayout(this);actions.setPadding(0,dp(12),0,dp(8));
-        access=button("Photo access",false);access.setOnClickListener(v->requestPermissions(new String[]{Manifest.permission.READ_MEDIA_IMAGES,Manifest.permission.READ_MEDIA_VISUAL_USER_SELECTED},READ));
+        LinearLayout heading=new LinearLayout(this);
+        heading.setGravity(Gravity.CENTER_VERTICAL);
+        heading.addView(text("XDR Photo Converter",22,INK,true),new LinearLayout.LayoutParams(0,-2,1));
+        checkUpdates=button("Updates",false);
+        checkUpdates.setPadding(dp(8),0,dp(8),0);
+        checkUpdates.setOnClickListener(v->updates.checkManually());
+        heading.addView(checkUpdates,new LinearLayout.LayoutParams(-2,dp(48)));
+        root.addView(heading);
+        LinearLayout actions=new LinearLayout(this);actions.setPadding(0,dp(8),0,dp(4));
+        access=button("Select photos",true);access.setOnClickListener(v->openSystemPicker());
+        albums=button("Browse albums",false);albums.setOnClickListener(v->openAlbums());
         recovery=button("Recovery",false);recovery.setOnClickListener(v->showRecovery());
-        actions.addView(access,new LinearLayout.LayoutParams(0,dp(44),1));LinearLayout.LayoutParams rp=new LinearLayout.LayoutParams(0,dp(44),1);rp.leftMargin=dp(8);actions.addView(recovery,rp);root.addView(actions);
+        actions.addView(access,new LinearLayout.LayoutParams(0,dp(48),1));LinearLayout.LayoutParams rp=new LinearLayout.LayoutParams(0,dp(48),1);rp.leftMargin=dp(8);actions.addView(albums,rp);root.addView(actions);
         LinearLayout line=new LinearLayout(this);line.setGravity(Gravity.CENTER_VERTICAL);
-        selectionLabel=text("0 selected",16,INK,true);line.addView(selectionLabel,new LinearLayout.LayoutParams(0,dp(40),1));clear=button("Clear",false);clear.setOnClickListener(v->{selected.clear();refreshSelection();});line.addView(clear,new LinearLayout.LayoutParams(dp(86),dp(38)));root.addView(line);
+        selectionLabel=text("",15,INK,true);
+        line.addView(selectionLabel,new LinearLayout.LayoutParams(0,-2,1));
+        clear=button("Clear",false);
+        clear.setOnClickListener(v->{selected.clear();selectionChanged();});
+        clear.setPadding(dp(8),0,dp(8),0);
+        clear.setMinWidth(dp(56));
+        line.addView(clear,new LinearLayout.LayoutParams(-2,dp(48)));
+        LinearLayout.LayoutParams rec=new LinearLayout.LayoutParams(-2,dp(48));
+        rec.leftMargin=dp(6);
+        line.addView(recovery,rec);
+        line.setPadding(0,0,0,dp(6));
+        root.addView(line);
         grid=new GridView(this);grid.setNumColumns(3);grid.setHorizontalSpacing(dp(6));grid.setVerticalSpacing(dp(6));grid.setStretchMode(GridView.STRETCH_COLUMN_WIDTH);
-        adapter=new GalleryAdapter();grid.setAdapter(adapter);
-        root.addView(grid,new LinearLayout.LayoutParams(-1,0,1));
+        adapter=new GalleryAdapter(selected.photos(),null,this::removePhoto);grid.setAdapter(adapter);
+        FrameLayout previewArea=new FrameLayout(this);
+        previewArea.addView(grid,new FrameLayout.LayoutParams(-1,-1));
+        LinearLayout empty=new LinearLayout(this);empty.setOrientation(LinearLayout.VERTICAL);
+        empty.setGravity(Gravity.CENTER);empty.setPadding(dp(28),dp(16),dp(28),dp(16));
+        TextView icon=text("＋",42,GREEN,true);icon.setGravity(Gravity.CENTER);empty.addView(icon);
+        TextView headline=text("No photos selected",20,INK,true);headline.setGravity(Gravity.CENTER);empty.addView(headline);
+        TextView hint=text("Choose up to 20 JPEGs from your albums or folders.",14,MUTED,false);
+        hint.setGravity(Gravity.CENTER);hint.setPadding(0,dp(8),0,dp(4));empty.addView(hint);
+        empty.setOnClickListener(v->openSystemPicker());
+        previewArea.addView(empty,new FrameLayout.LayoutParams(-1,-1));grid.setEmptyView(empty);
+        root.addView(previewArea,new LinearLayout.LayoutParams(-1,0,1));
         LinearLayout settings=new LinearLayout(this);settings.setOrientation(LinearLayout.VERTICAL);settings.setPadding(dp(12),dp(10),dp(12),dp(10));settings.setBackground(shape(Color.WHITE,14));
         auto=new Switch(this);auto.setText("Auto-correct bright, hazy photos");auto.setChecked(true);auto.setTextColor(INK);settings.addView(auto);
         strengthLabel=text("HDR intensity  ·  1.5 stops",14,INK,true);settings.addView(strengthLabel);
@@ -88,52 +156,193 @@ public class MainActivity extends Activity {
         progress=new ProgressBar(this,null,android.R.attr.progressBarStyleHorizontal);progress.setVisibility(View.GONE);root.addView(progress,new LinearLayout.LayoutParams(-1,dp(4)));
         status=text("",13,MUTED,false);status.setPadding(0,dp(6),0,dp(6));status.setMaxLines(3);root.addView(status);
         convert=button("Convert & replace",true);convert.setOnClickListener(v->confirmBatch());root.addView(convert,new LinearLayout.LayoutParams(-1,dp(52)));
-        refreshSelection();
     }
     private double getStrength(){return .5+strength.getProgress()/10.0;}
     private boolean canRead(){return checkSelfPermission(Manifest.permission.READ_MEDIA_IMAGES)==PackageManager.PERMISSION_GRANTED||checkSelfPermission(Manifest.permission.READ_MEDIA_VISUAL_USER_SELECTED)==PackageManager.PERMISSION_GRANTED;}
     private boolean exactAccess(){return checkSelfPermission(Manifest.permission.ACCESS_MEDIA_LOCATION)==PackageManager.PERMISSION_GRANTED;}
-    private void loadPhotos(){
+    // The standard Android photo picker returns read-only picker URIs. Use the
+    // system OPEN_DOCUMENT picker instead so selected local JPEGs can resolve to
+    // actual MediaStore entries, which are required for safe in-place replacement.
+    private void openSystemPicker(){
         if(busy)return;
-        if(!canRead()){status.setText("Grant access to photos to select JPEGs.");return;}
-        status.setText("Loading photos…");
+        if(selected.isFull()){
+            status.setText("Remove a photo to add another.");
+            return;
+        }
+        try{
+            Intent intent=new Intent(Intent.ACTION_OPEN_DOCUMENT);
+            intent.addCategory(Intent.CATEGORY_OPENABLE);
+            intent.setType("image/jpeg");
+            intent.putExtra(Intent.EXTRA_ALLOW_MULTIPLE,true);
+            intent.putExtra(Intent.EXTRA_LOCAL_ONLY,true);
+            intent.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
+            startActivityForResult(intent,PICK);
+        }catch(ActivityNotFoundException ex){openAlbums();}
+    }
+    private void receivePickedPhotos(Intent data){
+        if(data==null)return;
+        LinkedHashSet<Uri> uris=new LinkedHashSet<>();
+        ClipData clip=data.getClipData();
+        if(clip!=null){
+            for(int i=0;i<clip.getItemCount();i++){
+                Uri uri=clip.getItemAt(i).getUri();
+                if(uri!=null)uris.add(uri);
+            }
+        }
+        if(data.getData()!=null)uris.add(data.getData());
+        if(uris.isEmpty())return;
+        PhotoSelection draft=selected.copy();
+        int before=selected.size();
+        setBusy(true);
+        status.setText("Checking selected photos…");
         worker.execute(()->{
-            ArrayList<Photo> found=new ArrayList<>();String error=null;
-            try{
-                for(String volume:MediaStore.getExternalVolumeNames(this)){
-                    Uri collection=MediaStore.Images.Media.getContentUri(volume);
-                    String[] cols={MediaStore.Images.Media._ID,MediaStore.Images.Media.DISPLAY_NAME};
-                    try(Cursor c=getContentResolver().query(collection,cols,MediaStore.Images.Media.MIME_TYPE+"=?",
-                            new String[]{"image/jpeg"},MediaStore.Images.Media.DATE_TAKEN+" DESC")){
-                        if(c!=null)while(c.moveToNext()){
-                            long id=c.getLong(0);String name=c.getString(1);
-                            if(name!=null)found.add(new Photo(ContentUris.withAppendedId(collection,id),name));
-                        }
-                    }
-                }
-            }catch(Exception ex){error=ex.getMessage();}
-            final String err=error;runOnUiThread(()->{
-                if(isFinishing())return;photos.clear();photos.addAll(found);
-                HashSet<Uri> available=new HashSet<>();for(Photo p:found)available.add(p.uri);selected.retainAll(available);
-                cache.evictAll();refreshSelection();
-                status.setText(err==null?(found.isEmpty()?"No accessible JPEG photos.":found.size()+" JPEG photos available"):("Could not list gallery: "+err));
+            int unsupported=0,over=0,duplicates=0;
+            Set<String> volumes;
+            try{volumes=MediaStore.getExternalVolumeNames(this);}
+            catch(RuntimeException ex){volumes=Collections.emptySet();}
+            for(Uri uri:uris){
+                if(draft.isFull()){over++;continue;}
+                try{
+                    Photo photo=localPhotos.resolve(uri,volumes);
+                    if(draft.add(photo)==PhotoSelection.Result.DUPLICATE)duplicates++;
+                }catch(Exception ex){unsupported++;}
+            }
+            StringBuilder summary=new StringBuilder().append(draft.size()-before).append(" added");
+            if(duplicates>0)summary.append(" · ").append(duplicates).append(" already selected");
+            if(over>0)summary.append(" · ").append(over).append(" over batch limit");
+            if(unsupported>0)summary.append(" · ").append(unsupported).append(" unavailable");
+            boolean warn=unsupported>0;
+            runOnUiThread(()->{
+                if(isFinishing()||isDestroyed())return;
+                selected.replaceWith(draft);
+                setBusy(false);
+                status.setText(summary);
+                if(warn)new AlertDialog.Builder(this).setTitle("Some photos were unavailable")
+                    .setMessage("Choose local JPEGs from Images or internal storage. You can also use Browse albums to select editable gallery photos. No originals were changed.")
+                    .setPositiveButton("OK",null).show();
             });
         });
     }
+    private void requestAlbumAccess(){
+        requestPermissions(new String[]{Manifest.permission.READ_MEDIA_IMAGES,
+                Manifest.permission.READ_MEDIA_VISUAL_USER_SELECTED},READ);
+    }
+    private void openAlbums(){
+        if(busy)return;
+        if(!canRead()){requestAlbumAccess();return;}
+        setBusy(true);
+        status.setText("Loading albums…");
+        worker.execute(()->{
+            try{
+                List<Album> albums=localPhotos.albums();
+                runOnUiThread(()->{
+                    if(isFinishing()||isDestroyed())return;
+                    setBusy(false);
+                    showAlbumList(albums);
+                });
+            }catch(Exception ex){albumError();}
+        });
+    }
+    private void albumError(){
+        runOnUiThread(()->{
+            if(isFinishing()||isDestroyed())return;
+            setBusy(false);
+            status.setText("Could not read this album. Try Select photos or check gallery access.");
+        });
+    }
+    private void showAlbumList(List<Album> list){
+        status.setText("");
+        AlertDialog.Builder dialog=new AlertDialog.Builder(this)
+            .setNegativeButton("Cancel",null)
+            .setNeutralButton("Change access",(d,w)->requestAlbumAccess());
+        if(list.isEmpty()){
+            dialog.setTitle("No accessible JPEG albums")
+                .setMessage("Allow more photos or choose local JPEGs using Select photos.").show();
+            return;
+        }
+        ArrayAdapter<Album> rows=new ArrayAdapter<>(this,android.R.layout.simple_list_item_2,android.R.id.text1,list){
+            @Override public View getView(int position,View recycled,ViewGroup parent){
+                View row=super.getView(position,recycled,parent);
+                Album album=getItem(position);
+                TextView title=row.findViewById(android.R.id.text1);
+                TextView path=row.findViewById(android.R.id.text2);
+                title.setText(album.name+"  ("+album.count+")");
+                path.setText(album.location());
+                return row;
+            }
+        };
+        dialog.setTitle("Albums and folders").setAdapter(rows,(d,i)->openAlbum(list,list.get(i))).show();
+    }
+    private void openAlbum(List<Album> list,Album album){
+        setBusy(true);
+        status.setText("Loading photos…");
+        worker.execute(()->{
+            try{
+                List<Photo> items=localPhotos.load(album);
+                runOnUiThread(()->{
+                    if(isFinishing()||isDestroyed())return;
+                    setBusy(false);
+                    status.setText("");
+                    if(items.isEmpty())status.setText("No accessible JPEGs in this album.");
+                    else showAlbum(list,album,items);
+                });
+            }catch(Exception ex){albumError();}
+        });
+    }
+    private void showAlbum(List<Album> list,Album album,List<Photo> items){
+        PhotoSelection draft=selected.copy();
+        LinearLayout content=new LinearLayout(this);
+        content.setOrientation(LinearLayout.VERTICAL);
+        content.setPadding(dp(12),dp(4),dp(12),dp(4));
+        TextView count=text(draft.size()+" / "+LIMIT+" selected",14,MUTED,true);
+        content.addView(count);
+        GridView tiles=new GridView(this);
+        tiles.setNumColumns(3);
+        tiles.setHorizontalSpacing(dp(5));
+        tiles.setVerticalSpacing(dp(5));
+        tiles.setStretchMode(GridView.STRETCH_COLUMN_WIDTH);
+        tiles.setAdapter(new GalleryAdapter(items,draft,p->{
+            if(!draft.remove(p) && draft.add(p)==PhotoSelection.Result.FULL){
+                Toast.makeText(this,"Maximum "+LIMIT+" photos per batch",Toast.LENGTH_SHORT).show();
+                return;
+            }
+            count.setText(draft.size()+" / "+LIMIT+" selected");
+            tiles.invalidateViews();
+        }));
+        int height=Math.min(dp(480),getResources().getDisplayMetrics().heightPixels/2);
+        content.addView(tiles,new LinearLayout.LayoutParams(-1,height));
+        new AlertDialog.Builder(this).setTitle(album.name).setView(content)
+            .setPositiveButton("Done",(d,w)->applySelection(draft))
+            .setNeutralButton("Add & browse",(d,w)->{applySelection(draft);showAlbumList(list);})
+            .setNegativeButton("Cancel",null).show();
+    }
+    private void applySelection(PhotoSelection draft){
+        selected.replaceWith(draft);
+        selectionChanged();
+    }
+    private void selectionChanged(){
+        refreshSelection();
+        status.setText(selected.isEmpty()?"":"Tap a preview to remove it from the selection.");
+    }
     private void refreshSelection(){
-        selectionLabel.setText(selected.size()+" selected  /  "+LIMIT);
-        convert.setEnabled(!busy&&!selected.isEmpty());convert.setAlpha(convert.isEnabled()?1f:.45f);
-        clear.setEnabled(!busy&&!selected.isEmpty());access.setEnabled(!busy);recovery.setEnabled(!busy);
-        auto.setEnabled(!busy);strength.setEnabled(!busy);recovery.setText("Recovery"+(safe.pending().length>0?" ("+safe.pending().length+")":""));
+        selectionLabel.setText(selected.size()+" / "+LIMIT+" selected");
+        convert.setEnabled(!busy&&!selected.isEmpty());
+        convert.setAlpha(convert.isEnabled()?1f:.45f);
+        clear.setEnabled(!busy&&!selected.isEmpty());
+        access.setEnabled(!busy&&!selected.isFull());
+        albums.setEnabled(!busy);
+        recovery.setEnabled(!busy);
+        checkUpdates.setEnabled(!busy);
+        auto.setEnabled(!busy);
+        strength.setEnabled(!busy);
+        int pending=safe.pending().length;
+        recovery.setText("Recovery"+(pending>0?" ("+pending+")":""));
         adapter.notifyDataSetChanged();
     }
-    private void toggle(Photo p){
+    private void removePhoto(Photo photo){
         if(busy)return;
-        if(!selected.remove(p.uri)){
-            if(selected.size()==LIMIT){Toast.makeText(this,"Select up to "+LIMIT+" photos per batch",Toast.LENGTH_SHORT).show();return;}
-            selected.add(p.uri);
-        }
-        refreshSelection();
+        selected.remove(photo);
+        selectionChanged();
     }
     private void confirmBatch(){
         if(busy||selected.isEmpty())return;
@@ -144,13 +353,12 @@ public class MainActivity extends Activity {
                 .setPositiveButton("Continue",(d,w)->requestPermissions(new String[]{Manifest.permission.ACCESS_MEDIA_LOCATION},LOCATION)).setNegativeButton("Cancel",null).show();
             return;
         }
-        ArrayList<Photo> chosen=new ArrayList<>();for(Photo p:photos)if(selected.contains(p.uri))chosen.add(p);
-        if(chosen.isEmpty())return;
+        List<Photo> chosen=new ArrayList<>(selected.photos());
         new AlertDialog.Builder(this).setTitle("Replace "+chosen.size()+" selected JPEGs?")
             .setMessage("Existing HDR photos will be skipped. Each normal photo will be backed up privately, converted, checked, then overwritten with the same filename. Verified success removes the private backup. This is not reversible after successful replacement. Android will ask you to allow editing.")
             .setPositiveButton("Convert & replace",(d,w)->{
                 batch=chosen;batchAuto=auto.isChecked();batchStrength=getStrength();
-                ArrayList<Uri> uris=new ArrayList<>();for(Photo p:batch)uris.add(p.uri);
+                ArrayList<Uri> uris=new ArrayList<>();for(Photo p:batch)uris.add(Uri.parse(p.imageUri()));
                 requestWrite(uris,WRITE);
             }).setNegativeButton("Cancel",null).show();
     }
@@ -163,36 +371,41 @@ public class MainActivity extends Activity {
     }
     @Override public void onRequestPermissionsResult(int req,String[] permissions,int[] result){
         super.onRequestPermissionsResult(req,permissions,result);
-        if(req==READ)loadPhotos();
+        if(req==READ){if(canRead())openAlbums();else status.setText("Gallery access not granted. You can still use Select photos.");}
+        if(req==RESTORE_LOCATION){if(exactAccess())requestRestore();else status.setText("Permission denied. Recovery backup retained.");}
         if(req==LOCATION){if(exactAccess())confirmBatch();else status.setText("Original-file permission denied. No files changed.");}
     }
     @Override protected void onActivityResult(int req,int result,Intent data){
         super.onActivityResult(req,result,data);
-        if(req==WRITE){if(result==RESULT_OK&&!batch.isEmpty())runBatch();else{setBusy(false);status.setText("No files changed.");}}
+        if(req==AppUpdates.INSTALL_ACCESS){updates.installAccessResult();return;}
+        if(req==PICK){if(result==RESULT_OK)receivePickedPhotos(data);return;}
+        if(req==WRITE){if(result==RESULT_OK&&!batch.isEmpty())runBatch();else{batch=Collections.emptyList();setBusy(false);status.setText("No files changed.");}}
         if(req==RESTORE){if(result==RESULT_OK&&recoveryTarget!=null)runRecovery(false,null);else setBusy(false);}
         if(req==EXPORT){if(result==RESULT_OK&&data!=null&&data.getData()!=null&&recoveryTarget!=null)runRecovery(true,data.getData());else setBusy(false);}
     }
-    private void setBusy(boolean value){
+    void setBusy(boolean value){
         busy=value;getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
         if(!value)getWindow().clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
         refreshSelection();
     }
     private void runBatch(){
-        final List<Photo> list=new ArrayList<>(batch);
+        final List<Photo> list=batch;
+        batch=Collections.emptyList();
         progress.setMax(list.size());progress.setProgress(0);progress.setVisibility(View.VISIBLE);
         worker.execute(()->{
             int converted=0,skipped=0,failed=0;ArrayList<String> problems=new ArrayList<>();
             for(int i=0;i<list.size();i++){
-                Photo p=list.get(i);final int index=i;runOnUiThread(()->status.setText("Processing "+(index+1)+"/"+list.size()+" · "+p.name));
-                try{safe.convert(p.uri,p.name,batchAuto,batchStrength);converted++;}
+                Photo p=list.get(i);final int index=i;runOnUiThread(()->status.setText("Processing "+(index+1)+"/"+list.size()+" · "+p.name()));
+                try{safe.convert(Uri.parse(p.imageUri()),p.name(),batchAuto,batchStrength);converted++;}
                 catch(PhotoProcessor.AlreadyHdr ex){skipped++;}
-                catch(Exception|OutOfMemoryError ex){failed++;problems.add(p.name+": "+(ex.getMessage()==null?ex.getClass().getSimpleName():ex.getMessage()));}
+                catch(Exception|OutOfMemoryError ex){failed++;problems.add(p.name()+": "+(ex.getMessage()==null?ex.getClass().getSimpleName():ex.getMessage()));}
                 final int done=i+1;runOnUiThread(()->progress.setProgress(done));
                 if(safe.pending().length>0){problems.add("Stopped to protect originals. Open Recovery.");break;}
             }
             final String summary=converted+" converted · "+skipped+" already HDR · "+failed+" failed · "+(list.size()-converted-skipped-failed)+" not processed";
             runOnUiThread(()->{
-                setBusy(false);selected.clear();cache.evictAll();refreshSelection();progress.setVisibility(View.GONE);status.setText(summary);
+                if(isFinishing()||isDestroyed())return;
+                selected.clear();cache.evictAll();setBusy(false);progress.setVisibility(View.GONE);status.setText(summary);
                 new AlertDialog.Builder(this).setTitle("Batch complete").setMessage(summary+(problems.isEmpty()?"":"\n\n"+String.join("\n",problems))).setPositiveButton("Done",null).show();
             });
         });
@@ -205,26 +418,41 @@ public class MainActivity extends Activity {
         new AlertDialog.Builder(this).setTitle("Recover original photo").setItems(labels,(d,i)->{
             recoveryTarget=records[i];
             new AlertDialog.Builder(this).setTitle(labels[i]).setMessage("Restore the original in its existing gallery entry, or export it as a JPEG first. Do not uninstall the app while recovery is pending.")
-                .setPositiveButton("Restore",(x,y)->{
-                    try{if(!exactAccess())throw new Exception("Grant photo access and original-file permission first.");Uri u=Uri.parse(safe.record(recoveryTarget).getString("uri"));requestWrite(Collections.singletonList(u),RESTORE);}
-                    catch(Exception ex){status.setText(ex.getMessage());if(!exactAccess())requestPermissions(new String[]{Manifest.permission.ACCESS_MEDIA_LOCATION},LOCATION);}
-                })
+                .setPositiveButton("Restore",(x,y)->requestRestore())
                 .setNeutralButton("Export copy",(x,y)->{Intent intent=new Intent(Intent.ACTION_CREATE_DOCUMENT).setType("image/jpeg").addCategory(Intent.CATEGORY_OPENABLE).putExtra(Intent.EXTRA_TITLE,labels[i]);setBusy(true);startActivityForResult(intent,EXPORT);})
                 .setNegativeButton("Cancel",null).show();
         }).setNegativeButton("Close",null).show();
     }
+    private void requestRestore(){
+        if(recoveryTarget==null)return;
+        if(!exactAccess()){
+            requestPermissions(new String[]{Manifest.permission.ACCESS_MEDIA_LOCATION},RESTORE_LOCATION);
+            return;
+        }
+        try{
+            Uri uri=Uri.parse(safe.record(recoveryTarget).getString("uri"));
+            requestWrite(Collections.singletonList(uri),RESTORE);
+        }catch(Exception ex){status.setText(ex.getMessage());}
+    }
     private void runRecovery(boolean export,Uri result){
         File target=recoveryTarget;worker.execute(()->{
             String s;try{if(export){safe.export(target,result);s="Original exported; recovery remains available.";}else{safe.restore(target);s="Original restored and verified.";}}catch(Exception ex){s="Recovery unsuccessful. Original backup retained: "+ex.getMessage();}
-            String finalS=s;runOnUiThread(()->{setBusy(false);cache.evictAll();refreshSelection();status.setText(finalS);new AlertDialog.Builder(this).setTitle("Recovery result").setMessage(finalS).setPositiveButton("OK",null).show();});
+            String finalS=s;runOnUiThread(()->{if(isFinishing()||isDestroyed())return;setBusy(false);cache.evictAll();refreshSelection();status.setText(finalS);new AlertDialog.Builder(this).setTitle("Recovery result").setMessage(finalS).setPositiveButton("OK",null).show();});
         });
     }
+    private interface PhotoClick { void onClick(Photo p); }
     private final class GalleryAdapter extends BaseAdapter {
-        public int getCount(){return photos.size();}
-        public Object getItem(int pos){return photos.get(pos);}
+        private final List<Photo> items;private final PhotoSelection draft;private final PhotoClick listener;
+        GalleryAdapter(List<Photo> items,PhotoSelection draft,PhotoClick listener){
+            this.items=items;
+            this.draft=draft;
+            this.listener=listener;
+        }
+        public int getCount(){return items.size();}
+        public Object getItem(int pos){return items.get(pos);}
         public long getItemId(int pos){return pos;}
         public View getView(int position,View convertView, android.view.ViewGroup parent){
-            Photo p=photos.get(position);FrameLayout tile;ImageView img;TextView mark,name;
+            Photo p=items.get(position);FrameLayout tile;ImageView img;TextView mark,name;
             if(convertView==null){
                 tile=new FrameLayout(MainActivity.this);tile.setLayoutParams(new AbsListView.LayoutParams(-1,dp(148)));tile.setBackground(shape(0xffdde4de,8));tile.setClipToOutline(true);
                 img=new ImageView(MainActivity.this);img.setId(101);img.setScaleType(ImageView.ScaleType.CENTER_CROP);tile.addView(img,new FrameLayout.LayoutParams(-1,-1));
@@ -232,12 +460,27 @@ public class MainActivity extends Activity {
                 FrameLayout.LayoutParams ml=new FrameLayout.LayoutParams(dp(28),dp(28),Gravity.TOP|Gravity.END);ml.setMargins(dp(5),dp(5),dp(5),dp(5));tile.addView(mark,ml);
                 name=text("",10,Color.WHITE,false);name.setId(103);name.setSingleLine(true);name.setEllipsize(android.text.TextUtils.TruncateAt.MIDDLE);name.setBackgroundColor(0x99000000);name.setPadding(dp(4),dp(4),dp(4),dp(4));tile.addView(name,new FrameLayout.LayoutParams(-1,dp(25),Gravity.BOTTOM));
             }else{tile=(FrameLayout)convertView;img=tile.findViewById(101);mark=tile.findViewById(102);name=tile.findViewById(103);}
-            boolean checked=selected.contains(p.uri);mark.setText(checked?"✓":"○");mark.setBackground(shape(checked?GREEN:0x99000000,20));name.setText(p.name);
-            tile.setContentDescription(p.name+(checked?", selected":", not selected"));tile.setOnClickListener(v->toggle(p));
-            String key=p.uri.toString();img.setTag(key);Bitmap cached=cache.get(key);img.setImageBitmap(cached);
-            if(cached==null){final ImageView target=img;thumbs.execute(()->{
-                try{Bitmap b=getContentResolver().loadThumbnail(p.uri,new Size(dp(160),dp(180)),null);cache.put(key,b);runOnUiThread(()->{if(key.equals(target.getTag()))target.setImageBitmap(b);});}catch(Exception ignored){}
-            });}
+            boolean preview=draft==null;
+            boolean checked=!preview&&draft.contains(p);
+            mark.setText(preview?"×":checked?"✓":"○");
+            mark.setBackground(shape(checked?GREEN:0xbb15241e,20));
+            name.setText(p.name());
+            tile.setContentDescription(preview?"Remove "+p.name()+" from selection":p.name()+(checked?", selected":", not selected"));
+            tile.setOnClickListener(v->listener.onClick(p));
+            String key=p.imageUri();
+            img.setTag(key);
+            Bitmap cached=cache.get(key);
+            img.setImageBitmap(cached);
+            if(cached==null && !thumbs.isShutdown()){
+                final ImageView target=img;
+                thumbs.execute(()->{
+                    try{
+                        Bitmap b=getContentResolver().loadThumbnail(Uri.parse(p.previewUri()),new Size(dp(160),dp(180)),null);
+                        cache.put(key,b);
+                        runOnUiThread(()->{if(key.equals(target.getTag()))target.setImageBitmap(b);});
+                    }catch(Exception ignored){}
+                });
+            }
             return tile;
         }
     }

@@ -1,17 +1,24 @@
-# XDR Photo Converter (Android V1)
+# XDR Photo Converter for Android 14+
 
-Native, offline Android app for OPPO Reno15 / Android 14+. Converts selected SDR JPEGs to JPEG/R-style HDR and overwrites their existing MediaStore entries after Android grants batch write access. No Internet permission, account, server, or third-party runtime dependencies.
+Convert up to 20 local SDR JPEGs to Ultra HDR in place. The Java image processor works offline. Only the update checker and APK downloader use the network. No photos, filenames, or image metadata are sent to GitHub.
 
-## Build / install
-1. Extract the project and open the `XdrPhotoConverter` folder (containing settings.gradle) in Android Studio.
-2. Install Android SDK Platform 35, a JDK 17 or newer, and Gradle 8.9 (AGP 8.7.3). In Android Studio, select a local Gradle 8.9 installation under Settings > Build, Execution, Deployment > Build Tools > Gradle, or generate a wrapper with an installed Gradle.
-3. If using a terminal from the project folder, run `gradle wrapper --gradle-version 8.9` once, then `./gradlew assembleDebug` (Windows: `gradlew.bat assembleDebug`). Alternatively use Android Studio Build > Build APK(s).
-4. The APK should be in `app/build/outputs/apk/debug/app-debug.apk`. Install it on the Reno15 (or Run from Android Studio over USB).
+## Install and update
 
-The wrapper binary is not bundled. This source archive is not an APK; Android SDK and Gradle were unavailable in the creation workspace, so Android compilation/install has not been verified.
+Download **XDR-Photo-Converter.apk** from the [latest signed release](https://github.com/ageerasaiteja/xdr_converter/releases/latest). The [Actions workflow](https://github.com/ageerasaiteja/xdr_converter/actions/workflows/build-apk.yml) also retains a zipped copy of the same APK.
 
-## Use (first test with a duplicate of one non-HDR JPEG)
-- Open the app, tap Photo access and grant selected or all photo access. The grid shows accessible JPEGs; select up to 20.
+**Moving from v1.0** — The old debug APK and v1.1 use different signing keys. Open **Recovery** in v1.0 and resolve all pending backups first. Uninstalling deletes the app's private backups. Once Recovery is empty, uninstall the old debug build and install the signed release. Keep separate copies of important photos.
+
+- Starting with v1.1, the app checks GitHub on launch and again when it regains focus after an hour. The **Updates** menu shows the installed version and build. You can turn off automatic checks there or tap **Check now**.
+- Choose **Update** to download a newer build, or **Later** to defer that build for a day. Android may require permission to install apps from this source and a final confirmation. The app verifies the download size, SHA-256 digest, package ID, version, and signing certificate before passing the APK to Android.
+- Automatic checks fail quietly when offline. Updates wait until conversion is idle and Recovery is clear.
+
+## Choose photos and convert
+
+Test first with a copy of a non-HDR JPEG.
+
+- The home screen starts empty. Tap **Select photos** to open the system document picker. Select local JPEGs from Images or internal storage. Long-press a photo to begin a multiple selection if needed.
+- Alternatively, tap **Browse albums** and grant access to selected photos or the gallery. Open a folder, tap thumbnails, then choose **Done** or **Add & browse**. **Cancel** discards changes in the open folder. Use **Change access** to adjust which photos Android makes available.
+- The home screen shows only selected photos. Tap a preview marked × to remove it or use **Clear** to empty the selection. Neither action deletes files. Only local JPEGs that resolve to a specific MediaStore image can be replaced.
 - Optionally turn off automatic correction (an adaptive, conservative curve applied only when a photo appears bright and low-contrast). HDR intensity defaults to 1.5 stops.
 - Tap Convert & replace. Grant original-file metadata access when requested; the location-metadata permission enables byte-exact backup reads, not device tracking. Approve Android's batch edit prompt.
 - Keep the app open until done. Open the same gallery entry in OPPO Photos and check the ProXDR label. Existing HDR photos are skipped; the app does not delete gallery entries or create additional entries.
@@ -27,11 +34,24 @@ The wrapper binary is not bundled. This source archive is not an APK; Android SD
 - MediaStore update permission and gallery behavior depend on the OS and device; actual write/restore behavior must be verified on a phone. There is no bypass of Android consent.
 - If recovery shows a record, subsequent conversions are blocked until it is resolved.
 
-## Local codec tests
-With JDK 17+ installed:
+## Builds and signing
+
+All APK builds run in GitHub Actions. Push to `main` or manually run **Build Android APK** on that branch. After the Java tests pass, the workflow builds a release APK, signs it, verifies the certificate, and uploads the artifact. A separate job publishes a release for the current head of `main`. The app uses the public GitHub Releases API so no GitHub credentials are embedded in the APK.
+
+The workflow run number is the Android version code. The release tag has the form `v1.1-build.2`. Each new workflow run on the same branch can ship an update even if the display version stays the same. Keep version codes increasing and change the numeric display version in `app/build.gradle` for named releases.
+
+Signing uses the repository secrets `XDR_KEYSTORE_BASE64` (PKCS12 with alias `xdr`) and `XDR_SIGNING_PASSWORD`. Keep the encrypted key and its password backed up securely outside Git. Future upgrades require that same signing key. The workflow checks the certificate fingerprint before publishing.
+
+## Local Java tests
+
+Run with JDK 17. These tests do not build an APK.
+
 ```sh
-mkdir -p out
-javac -d out app/src/main/java/dev/saiteja/xdr/UltraHdr.java tests/CodecTest.java
-java -cp out dev.saiteja.xdr.CodecTest
+src=app/src/main/java/dev/saiteja/xdr
+javac -d build/tests "$src/PhotoSelection.java" "$src/UpdateRelease.java" "$src/UltraHdr.java" tests/*.java
+java -cp build/tests dev.saiteja.xdr.SelectionTest
+java -cp build/tests dev.saiteja.xdr.UpdateReleaseTest
+java -cp build/tests dev.saiteja.xdr.CodecTest
 ```
-Optional arguments: base JPEG, gain-map JPEG, output JPEG. The codec tests verify primary/gain dimensions and decoding, unchanged sample pixels at the packaging stage, byte bounds, truncation rejection, and existing HDR metadata detection.
+
+Selection tests cover duplicates, album drafts, the batch limit and removal. Update tests cover version comparisons, release URLs, malformed metadata and download integrity. The codec tests verify image dimensions, JPEG decoding, pixel samples, MPF bounds, truncation rejection and HDR detection.
