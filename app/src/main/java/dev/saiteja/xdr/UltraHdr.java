@@ -10,6 +10,7 @@ import java.util.Arrays;
 public final class UltraHdr {
     private static final byte[] XMP = ascii("http://ns.adobe.com/xap/1.0/\0");
     private static final byte[] MPF = ascii("MPF\0");
+    private static final byte[] EXIF = ascii("Exif\0\0");
     private UltraHdr() {}
     static byte[] ascii(String s) { return s.getBytes(StandardCharsets.UTF_8); }
     static byte[] join(byte[]... parts) throws IOException {
@@ -37,6 +38,30 @@ public final class UltraHdr {
         if(p>jpeg.length-2) throw new IOException("Invalid JPEG header");
         return join(Arrays.copyOfRange(jpeg,0,p),join(blocks),Arrays.copyOfRange(jpeg,p,jpeg.length));
     }
+    // Keep TIFF offsets, unknown camera tags and MakerNotes intact. Only the
+    // EXIF APP1 segment travels with the new pixels. XMP and MPF are rebuilt.
+    static byte[] originalExif(byte[] jpeg) throws IOException {
+        if(jpeg.length<2 || u16(jpeg,0)!=0xffd8)throw new IOException("Invalid JPEG header");
+        byte[] exif=null;
+        int pos=2;
+        while(pos<jpeg.length){
+            if((jpeg[pos]&255)!=0xff)throw new IOException("Invalid JPEG marker");
+            while(pos<jpeg.length && (jpeg[pos]&255)==0xff)pos++;
+            if(pos==jpeg.length)throw new IOException("Incomplete JPEG marker");
+            int marker=jpeg[pos++]&255;
+            if(marker==0xda || marker==0xd9)break;
+            if(marker==0x01 || (marker>=0xd0 && marker<=0xd7))continue;
+            if(pos+2>jpeg.length)throw new IOException("Incomplete JPEG header");
+            int length=u16(jpeg,pos);
+            if(length<2 || length>jpeg.length-pos)throw new IOException("Invalid JPEG segment length");
+            if(marker==0xe1 && length>=2+EXIF.length && starts(jpeg,pos+2,EXIF)){
+                if(exif!=null)throw new IOException("Multiple EXIF blocks in original JPEG");
+                exif=Arrays.copyOfRange(jpeg,pos-2,pos+length);
+            }
+            pos+=length;
+        }
+        return exif==null?new byte[0]:exif;
+    }
     static byte[] xmp(String xml) throws IOException { return segment(0xe1,join(XMP,ascii(xml))); }
     static byte[] mpf(int primary, int gain, int offset) throws IOException {
         ByteBuffer t=ByteBuffer.allocate(82).order(ByteOrder.BIG_ENDIAN);
@@ -52,14 +77,18 @@ public final class UltraHdr {
     private static final String OPEN="<x:xmpmeta xmlns:x=\"adobe:ns:meta/\"><rdf:RDF xmlns:rdf=\"http://www.w3.org/1999/02/22-rdf-syntax-ns#\">";
     private static final String CLOSE="</rdf:RDF></x:xmpmeta>";
     public static byte[] encode(byte[] base,byte[] map,double stops) throws IOException {
+        return encode(base,map,stops,new byte[0]);
+    }
+    static byte[] encode(byte[] base,byte[] map,double stops,byte[] exif) throws IOException {
         if(!Double.isFinite(stops)||stops<0.25||stops>3) throw new IOException("Invalid HDR strength");
+        if(exif.length>0 && originalExif(base).length>0)throw new IOException("Duplicate EXIF metadata");
         String s=String.format(java.util.Locale.ROOT,"%.3f",stops);
         byte[] gain=inject(map,xmp(OPEN+"<rdf:Description xmlns:hdrgm=\"http://ns.adobe.com/hdr-gain-map/1.0/\" hdrgm:Version=\"1.0\" hdrgm:GainMapMin=\"0\" hdrgm:GainMapMax=\""+s+"\" hdrgm:Gamma=\"1\" hdrgm:OffsetSDR=\"0\" hdrgm:OffsetHDR=\"0\" hdrgm:HDRCapacityMin=\"0\" hdrgm:HDRCapacityMax=\""+s+"\" hdrgm:BaseRenditionIsHDR=\"False\"/>"+CLOSE));
         byte[] meta=xmp(OPEN+"<rdf:Description xmlns:Container=\"http://ns.google.com/photos/1.0/container/\" xmlns:Item=\"http://ns.google.com/photos/1.0/container/item/\" xmlns:hdrgm=\"http://ns.adobe.com/hdr-gain-map/1.0/\" hdrgm:Version=\"1.0\"><Container:Directory><rdf:Seq><rdf:li rdf:parseType=\"Resource\"><Container:Item Item:Semantic=\"Primary\" Item:Mime=\"image/jpeg\"/></rdf:li><rdf:li rdf:parseType=\"Resource\"><Container:Item Item:Semantic=\"GainMap\" Item:Mime=\"image/jpeg\" Item:Length=\""+gain.length+"\"/></rdf:li></rdf:Seq></Container:Directory></rdf:Description>"+CLOSE);
-        byte[] probe=inject(base,meta,mpf(0,0,0));
+        byte[] probe=inject(base,exif,meta,mpf(0,0,0));
         int marker=findMpf(probe);
         if(marker<0) throw new IOException("MPF header not found");
-        byte[] out=join(inject(base,meta,mpf(probe.length,gain.length,probe.length-marker)),gain);
+        byte[] out=join(inject(base,exif,meta,mpf(probe.length,gain.length,probe.length-marker)),gain);
         validate(out); return out;
     }
     // TIFF header begins immediately after MPF signature.

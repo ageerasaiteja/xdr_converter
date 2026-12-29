@@ -3,9 +3,7 @@ package dev.saiteja.xdr;
 import android.graphics.Bitmap;
 import android.graphics.BitmapFactory;
 import android.graphics.ColorSpace;
-import android.media.ExifInterface;
 import java.io.*;
-import java.util.Arrays;
 
 final class PhotoProcessor {
     private static final int MAX_PIXELS=24_000_000;
@@ -19,6 +17,7 @@ final class PhotoProcessor {
         if(original.length()>MAX_BYTES) throw new IOException("JPEG exceeds 100 MB");
         byte[] raw=java.nio.file.Files.readAllBytes(original.toPath());
         if(UltraHdr.hasHdrMetadata(raw)) throw new AlreadyHdr();
+        byte[] exif=UltraHdr.originalExif(raw);
         raw=null;
         BitmapFactory.Options bounds=new BitmapFactory.Options(); bounds.inJustDecodeBounds=true;
         BitmapFactory.decodeFile(original.getPath(),bounds); checkSize(bounds);
@@ -38,7 +37,6 @@ final class PhotoProcessor {
                 if(!bitmap.compress(Bitmap.CompressFormat.JPEG,96,out)) throw new IOException("JPEG compression failed");
                 out.getFD().sync();
             }
-            preserveExif(original,work);
             small=Bitmap.createScaledBitmap(bitmap,Math.max(1,w/2),Math.max(1,h/2),true);
             int gw=small.getWidth(),gh=small.getHeight();
             // Highlight-selective, spatially varying gain; no fabricated scene detail.
@@ -56,7 +54,7 @@ final class PhotoProcessor {
             }
             ByteArrayOutputStream gain=new ByteArrayOutputStream();
             if(!map.compress(Bitmap.CompressFormat.JPEG,95,gain)) throw new IOException("Gain-map encoding failed");
-            byte[] out=UltraHdr.encode(java.nio.file.Files.readAllBytes(work.toPath()),gain.toByteArray(),stops);
+            byte[] out=UltraHdr.encode(java.nio.file.Files.readAllBytes(work.toPath()),gain.toByteArray(),stops,exif);
             int[] lengths=UltraHdr.validate(out);
             BitmapFactory.Options a=new BitmapFactory.Options(); a.inJustDecodeBounds=true;
             BitmapFactory.decodeByteArray(out,0,lengths[0],a);
@@ -108,11 +106,5 @@ final class PhotoProcessor {
             for(int x=0;x<w;x++){int c=row[x];row[x]=0xff000000|(lut[(c>>>16)&255]<<16)|(lut[(c>>>8)&255]<<8)|lut[c&255];}
             b.setPixels(row,0,w,0,y,w,1);
         }
-    }
-    private static void preserveExif(File original, File output) throws IOException {
-        ExifInterface a=new ExifInterface(original.getPath()),b=new ExifInterface(output.getPath());
-        String[] tags={"Orientation","DateTime","DateTimeOriginal","DateTimeDigitized","OffsetTime","OffsetTimeOriginal","OffsetTimeDigitized","SubSecTime","SubSecTimeOriginal","SubSecTimeDigitized","Make","Model","LensMake","LensModel","FNumber","ExposureTime","PhotographicSensitivity","ISOSpeedRatings","FocalLength","FocalLengthIn35mmFilm","ExposureBiasValue","WhiteBalance","Flash","GPSLatitude","GPSLatitudeRef","GPSLongitude","GPSLongitudeRef","GPSAltitude","GPSAltitudeRef","GPSDateStamp","GPSTimeStamp","GPSProcessingMethod"};
-        for(String tag:tags){String v=a.getAttribute(tag);if(v!=null)b.setAttribute(tag,v);}
-        b.saveAttributes();
     }
 }
