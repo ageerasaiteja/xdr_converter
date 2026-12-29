@@ -11,6 +11,7 @@ import android.graphics.drawable.GradientDrawable;
 import android.net.Uri;
 import android.os.Bundle;
 import android.provider.MediaStore;
+import android.provider.Settings;
 import dev.saiteja.xdr.LocalPhotos.Album;
 import dev.saiteja.xdr.PhotoSelection.Photo;
 import static dev.saiteja.xdr.PhotoSelection.LIMIT;
@@ -23,7 +24,8 @@ import java.util.*;
 import java.util.concurrent.*;
 
 public class MainActivity extends Activity {
-    private static final int READ=10, LOCATION=11, WRITE=12, RESTORE=13, EXPORT=14, PICK=15, RESTORE_LOCATION=16;
+    private static final int READ=10, WRITE=12, RESTORE=13, EXPORT=14, PICK=15;
+    private static final int CONVERT_ACCESS=16, RESTORE_ACCESS=17;
     private static final int GREEN=0xff17654c, INK=0xff1b2922, MUTED=0xff5e6c64, BG=0xfff4f5f2;
     private final ExecutorService worker=Executors.newSingleThreadExecutor(), thumbs=Executors.newFixedThreadPool(2);
     private final LruCache<String,Bitmap> cache=new LruCache<String,Bitmap>(14*1024*1024){
@@ -159,7 +161,49 @@ public class MainActivity extends Activity {
     }
     private double getStrength(){return .5+strength.getProgress()/10.0;}
     private boolean canRead(){return checkSelfPermission(Manifest.permission.READ_MEDIA_IMAGES)==PackageManager.PERMISSION_GRANTED||checkSelfPermission(Manifest.permission.READ_MEDIA_VISUAL_USER_SELECTED)==PackageManager.PERMISSION_GRANTED;}
-    private boolean exactAccess(){return checkSelfPermission(Manifest.permission.ACCESS_MEDIA_LOCATION)==PackageManager.PERMISSION_GRANTED;}
+    private boolean hasOriginalAccess(){
+        return canRead() && checkSelfPermission(Manifest.permission.ACCESS_MEDIA_LOCATION)
+                == PackageManager.PERMISSION_GRANTED;
+    }
+
+    private void requestOriginalAccess(int request){
+        // A document picker grant covers the chosen URI, but does not grant
+        // the runtime photo permissions needed for an unredacted MediaStore read.
+        new AlertDialog.Builder(this)
+                .setTitle("Allow access to original photos")
+                .setMessage("Android needs photo access to preserve embedded location data. If you choose selected photos, include the photos you want to edit or restore.")
+                .setPositiveButton("Continue",(dialog,which)->requestPermissions(new String[]{
+                        Manifest.permission.READ_MEDIA_IMAGES,
+                        Manifest.permission.READ_MEDIA_VISUAL_USER_SELECTED,
+                        Manifest.permission.ACCESS_MEDIA_LOCATION
+                },request))
+                .setNegativeButton("Cancel",null)
+                .show();
+    }
+
+    private void originalAccessResult(int request, boolean fromSettings){
+        if(hasOriginalAccess()){
+            if(request==RESTORE_ACCESS)requestRestore();
+            else confirmBatch();
+            return;
+        }
+        status.setText(request==RESTORE_ACCESS ? "Recovery backup retained." : "No photos changed.");
+        if(fromSettings)return;
+        new AlertDialog.Builder(this)
+                .setTitle("Photo access needed")
+                .setMessage("In App settings, open Permissions and allow Photos and videos. Include the photos you selected. If Android offers a separate option for photo location data, allow it too.")
+                .setPositiveButton("App settings",(dialog,which)->{
+                    Intent settings=new Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                            Uri.fromParts("package",getPackageName(),null));
+                    try{
+                        startActivityForResult(settings,request);
+                    }catch(ActivityNotFoundException ex){
+                        status.setText("Open Settings and check XDR Photo Converter permissions.");
+                    }
+                })
+                .setNegativeButton("Cancel",null)
+                .show();
+    }
     // The standard Android photo picker returns read-only picker URIs. Use the
     // system OPEN_DOCUMENT picker instead so selected local JPEGs can resolve to
     // actual MediaStore entries, which are required for safe in-place replacement.
@@ -347,10 +391,8 @@ public class MainActivity extends Activity {
     private void confirmBatch(){
         if(busy||selected.isEmpty())return;
         if(safe.pending().length>0){new AlertDialog.Builder(this).setTitle("Recovery required").setMessage("Resolve any interrupted replacements before converting more photos.").setPositiveButton("Recovery",(d,w)->showRecovery()).setNegativeButton("Cancel",null).show();return;}
-        if(!exactAccess()){
-            new AlertDialog.Builder(this).setTitle("Permission for original files")
-                .setMessage("Android may redact embedded GPS data from photo reads. Allow photo location metadata access so the app can back up the unmodified original. No location tracking or uploads are performed.")
-                .setPositiveButton("Continue",(d,w)->requestPermissions(new String[]{Manifest.permission.ACCESS_MEDIA_LOCATION},LOCATION)).setNegativeButton("Cancel",null).show();
+        if(!hasOriginalAccess()){
+            requestOriginalAccess(CONVERT_ACCESS);
             return;
         }
         List<Photo> chosen=new ArrayList<>(selected.photos());
@@ -372,11 +414,14 @@ public class MainActivity extends Activity {
     @Override public void onRequestPermissionsResult(int req,String[] permissions,int[] result){
         super.onRequestPermissionsResult(req,permissions,result);
         if(req==READ){if(canRead())openAlbums();else status.setText("Gallery access not granted. You can still use Select photos.");}
-        if(req==RESTORE_LOCATION){if(exactAccess())requestRestore();else status.setText("Permission denied. Recovery backup retained.");}
-        if(req==LOCATION){if(exactAccess())confirmBatch();else status.setText("Original-file permission denied. No files changed.");}
+        if(req==CONVERT_ACCESS || req==RESTORE_ACCESS)originalAccessResult(req,false);
     }
     @Override protected void onActivityResult(int req,int result,Intent data){
         super.onActivityResult(req,result,data);
+        if(req==CONVERT_ACCESS || req==RESTORE_ACCESS){
+            originalAccessResult(req,true);
+            return;
+        }
         if(req==AppUpdates.INSTALL_ACCESS){updates.installAccessResult();return;}
         if(req==PICK){if(result==RESULT_OK)receivePickedPhotos(data);return;}
         if(req==WRITE){if(result==RESULT_OK&&!batch.isEmpty())runBatch();else{batch=Collections.emptyList();setBusy(false);status.setText("No files changed.");}}
@@ -425,8 +470,8 @@ public class MainActivity extends Activity {
     }
     private void requestRestore(){
         if(recoveryTarget==null)return;
-        if(!exactAccess()){
-            requestPermissions(new String[]{Manifest.permission.ACCESS_MEDIA_LOCATION},RESTORE_LOCATION);
+        if(!hasOriginalAccess()){
+            requestOriginalAccess(RESTORE_ACCESS);
             return;
         }
         try{
