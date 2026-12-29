@@ -8,7 +8,7 @@ android {
         targetSdk 35
         // The same workflow run number is used in the release tag and the installed APK.
         versionCode Integer.parseInt(providers.gradleProperty('xdrBuild').getOrElse('2'))
-        versionName '1.1.1'
+        versionName '1.2'
     }
     compileOptions { sourceCompatibility JavaVersion.VERSION_17; targetCompatibility JavaVersion.VERSION_17 }
 }

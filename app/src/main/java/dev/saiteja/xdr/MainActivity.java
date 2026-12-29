@@ -157,7 +157,7 @@ public class MainActivity extends Activity {
         });settings.addView(strength);root.addView(settings);
         progress=new ProgressBar(this,null,android.R.attr.progressBarStyleHorizontal);progress.setVisibility(View.GONE);root.addView(progress,new LinearLayout.LayoutParams(-1,dp(4)));
         status=text("",13,MUTED,false);status.setPadding(0,dp(6),0,dp(6));status.setMaxLines(3);root.addView(status);
-        convert=button("Convert & replace",true);convert.setOnClickListener(v->confirmBatch());root.addView(convert,new LinearLayout.LayoutParams(-1,dp(52)));
+        convert=button("Convert to HDR",true);convert.setOnClickListener(v->confirmBatch());root.addView(convert,new LinearLayout.LayoutParams(-1,dp(52)));
     }
     private double getStrength(){return .5+strength.getProgress()/10.0;}
     private boolean canRead(){return checkSelfPermission(Manifest.permission.READ_MEDIA_IMAGES)==PackageManager.PERMISSION_GRANTED||checkSelfPermission(Manifest.permission.READ_MEDIA_VISUAL_USER_SELECTED)==PackageManager.PERMISSION_GRANTED;}
@@ -379,8 +379,8 @@ public class MainActivity extends Activity {
         checkUpdates.setEnabled(!busy);
         auto.setEnabled(!busy);
         strength.setEnabled(!busy);
-        int pending=safe.pending().length;
-        recovery.setText("Recovery"+(pending>0?" ("+pending+")":""));
+        int backups=safe.backups().length;
+        recovery.setText("Recovery"+(backups>0?" ("+backups+")":""));
         adapter.notifyDataSetChanged();
     }
     private void removePhoto(Photo photo){
@@ -395,12 +395,28 @@ public class MainActivity extends Activity {
             requestOriginalAccess(CONVERT_ACCESS);
             return;
         }
-        List<Photo> chosen=new ArrayList<>(selected.photos());
-        new AlertDialog.Builder(this).setTitle("Replace "+chosen.size()+" selected JPEGs?")
-            .setMessage("Existing HDR photos will be skipped. Each normal photo will be backed up privately, converted, checked, then overwritten with the same filename. Verified success removes the private backup. This is not reversible after successful replacement. Android will ask you to allow editing.")
-            .setPositiveButton("Convert & replace",(d,w)->{
-                batch=chosen;batchAuto=auto.isChecked();batchStrength=getStrength();
-                ArrayList<Uri> uris=new ArrayList<>();for(Photo p:batch)uris.add(Uri.parse(p.imageUri()));
+        new AlertDialog.Builder(this).setTitle("Convert "+selected.size()+" selected JPEGs?")
+            .setMessage("Save HDR copies in "+SafeReplace.ALBUM+" and keep the originals. Existing HDR photos will be skipped.")
+            .setPositiveButton("Save HDR copies",(d,w)->{
+                prepareBatch();
+                setBusy(true);
+                runBatch(false);
+            })
+            .setNeutralButton("Replace originals",(d,w)->confirmReplacement())
+            .setNegativeButton("Cancel",null).show();
+    }
+    private void prepareBatch(){
+        batch=new ArrayList<>(selected.photos());
+        batchAuto=auto.isChecked();
+        batchStrength=getStrength();
+    }
+    private void confirmReplacement(){
+        new AlertDialog.Builder(this).setTitle("Overwrite the selected photos?")
+            .setMessage("This edits the original files in place. If a photo disappears from your gallery, open Recovery to export the original. Backups use private storage until you remove them.")
+            .setPositiveButton("Replace originals",(d,w)->{
+                prepareBatch();
+                ArrayList<Uri> uris=new ArrayList<>();
+                for(Photo photo:batch)uris.add(Uri.parse(photo.imageUri()));
                 requestWrite(uris,WRITE);
             }).setNegativeButton("Cancel",null).show();
     }
@@ -424,7 +440,7 @@ public class MainActivity extends Activity {
         }
         if(req==AppUpdates.INSTALL_ACCESS){updates.installAccessResult();return;}
         if(req==PICK){if(result==RESULT_OK)receivePickedPhotos(data);return;}
-        if(req==WRITE){if(result==RESULT_OK&&!batch.isEmpty())runBatch();else{batch=Collections.emptyList();setBusy(false);status.setText("No files changed.");}}
+        if(req==WRITE){if(result==RESULT_OK&&!batch.isEmpty())runBatch(true);else{batch=Collections.emptyList();setBusy(false);status.setText("No files changed.");}}
         if(req==RESTORE){if(result==RESULT_OK&&recoveryTarget!=null)runRecovery(false,null);else setBusy(false);}
         if(req==EXPORT){if(result==RESULT_OK&&data!=null&&data.getData()!=null&&recoveryTarget!=null)runRecovery(true,data.getData());else setBusy(false);}
     }
@@ -433,40 +449,84 @@ public class MainActivity extends Activity {
         if(!value)getWindow().clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
         refreshSelection();
     }
-    private void runBatch(){
+    private void runBatch(boolean replace){
         final List<Photo> list=batch;
         batch=Collections.emptyList();
         progress.setMax(list.size());progress.setProgress(0);progress.setVisibility(View.VISIBLE);
         worker.execute(()->{
-            int converted=0,skipped=0,failed=0;ArrayList<String> problems=new ArrayList<>();
+            int converted=0,skipped=0,failed=0;
+            ArrayList<String> problems=new ArrayList<>(),savedNames=new ArrayList<>();
             for(int i=0;i<list.size();i++){
                 Photo p=list.get(i);final int index=i;runOnUiThread(()->status.setText("Processing "+(index+1)+"/"+list.size()+" · "+p.name()));
-                try{safe.convert(Uri.parse(p.imageUri()),p.name(),batchAuto,batchStrength);converted++;}
+                try{
+                    String name=safe.convert(Uri.parse(p.imageUri()),p.name(),batchAuto,batchStrength,replace);
+                    savedNames.add(name);
+                    converted++;
+                }
                 catch(PhotoProcessor.AlreadyHdr ex){skipped++;}
                 catch(Exception|OutOfMemoryError ex){failed++;problems.add(p.name()+": "+(ex.getMessage()==null?ex.getClass().getSimpleName():ex.getMessage()));}
                 final int done=i+1;runOnUiThread(()->progress.setProgress(done));
                 if(safe.pending().length>0){problems.add("Stopped to protect originals. Open Recovery.");break;}
             }
-            final String summary=converted+" converted · "+skipped+" already HDR · "+failed+" failed · "+(list.size()-converted-skipped-failed)+" not processed";
+            final String summary=converted+(replace?" replaced":" saved")+" · "+skipped+" already HDR · "+failed+" failed · "+(list.size()-converted-skipped-failed)+" not processed";
+            StringBuilder details=new StringBuilder(summary);
+            if(!savedNames.isEmpty()){
+                details.append(replace?"\n\nOriginals saved in Recovery.":"\n\nSaved in "+SafeReplace.ALBUM+"\n"+String.join("\n",savedNames));
+            }
+            if(!problems.isEmpty())details.append("\n\n").append(String.join("\n",problems));
             runOnUiThread(()->{
                 if(isFinishing()||isDestroyed())return;
                 selected.clear();cache.evictAll();setBusy(false);progress.setVisibility(View.GONE);status.setText(summary);
-                new AlertDialog.Builder(this).setTitle("Batch complete").setMessage(summary+(problems.isEmpty()?"":"\n\n"+String.join("\n",problems))).setPositiveButton("Done",null).show();
+                new AlertDialog.Builder(this).setTitle("Batch complete").setMessage(details).setPositiveButton("Done",null).show();
             });
         });
     }
     private void showRecovery(){
-        File[] records=safe.pending();
-        if(records.length==0){new AlertDialog.Builder(this).setTitle("Recovery").setMessage("No interrupted replacements. Successfully verified replacements do not keep a backup.").setPositiveButton("OK",null).show();return;}
+        File[] records=safe.backups();
+        if(records.length==0){new AlertDialog.Builder(this).setTitle("Recovery").setMessage("No original backups saved. Replacing a photo keeps its original here.").setPositiveButton("OK",null).show();return;}
         String[] labels=new String[records.length];
-        for(int i=0;i<records.length;i++){try{labels[i]=safe.record(records[i]).getString("name");}catch(Exception ex){labels[i]="Unresolved backup "+(i+1);}}
-        new AlertDialog.Builder(this).setTitle("Recover original photo").setItems(labels,(d,i)->{
+        for(int i=0;i<records.length;i++){
+            try{
+                String name=safe.record(records[i]).getString("name");
+                labels[i]=safe.isSaved(records[i])?name:"Needs recovery · "+name;
+            }catch(Exception ex){labels[i]="Unresolved backup "+(i+1);}
+        }
+        new AlertDialog.Builder(this).setTitle("Original backups").setItems(labels,(d,i)->{
             recoveryTarget=records[i];
-            new AlertDialog.Builder(this).setTitle(labels[i]).setMessage("Restore the original in its existing gallery entry, or export it as a JPEG first. Do not uninstall the app while recovery is pending.")
-                .setPositiveButton("Restore",(x,y)->requestRestore())
-                .setNeutralButton("Export copy",(x,y)->{Intent intent=new Intent(Intent.ACTION_CREATE_DOCUMENT).setType("image/jpeg").addCategory(Intent.CATEGORY_OPENABLE).putExtra(Intent.EXTRA_TITLE,labels[i]);setBusy(true);startActivityForResult(intent,EXPORT);})
-                .setNegativeButton("Cancel",null).show();
+            String[] actions=safe.isSaved(recoveryTarget)
+                    ?new String[]{"Export original","Restore in place","Remove backup"}
+                    :new String[]{"Export original","Restore in place"};
+            new AlertDialog.Builder(this).setTitle(labels[i])
+                    .setItems(actions,(x,action)->{
+                        if(action==0)exportOriginal();
+                        else if(action==1)requestRestore();
+                        else confirmDiscard(recoveryTarget);
+                    }).setNegativeButton("Cancel",null).show();
         }).setNegativeButton("Close",null).show();
+    }
+    private void exportOriginal(){
+        try{
+            String name=safe.record(recoveryTarget).getString("name");
+            Intent intent=new Intent(Intent.ACTION_CREATE_DOCUMENT).setType("image/jpeg")
+                    .addCategory(Intent.CATEGORY_OPENABLE).putExtra(Intent.EXTRA_TITLE,name);
+            setBusy(true);
+            startActivityForResult(intent,EXPORT);
+        }catch(Exception ex){
+            setBusy(false);
+            status.setText("Could not open the export dialog. Backup retained.");
+        }
+    }
+    private void confirmDiscard(File file){
+        new AlertDialog.Builder(this).setTitle("Remove the private backup?")
+                .setMessage("Check the photo in your gallery first. Removing this backup permanently deletes the saved original from Recovery.")
+                .setNegativeButton("Cancel",null)
+                .setPositiveButton("Remove backup",(d,w)->{
+                    try{
+                        safe.discardSaved(file);
+                        refreshSelection();
+                        status.setText("Backup removed.");
+                    }catch(Exception ex){status.setText("Could not remove backup.");}
+                }).show();
     }
     private void requestRestore(){
         if(recoveryTarget==null)return;
@@ -477,11 +537,11 @@ public class MainActivity extends Activity {
         try{
             Uri uri=Uri.parse(safe.record(recoveryTarget).getString("uri"));
             requestWrite(Collections.singletonList(uri),RESTORE);
-        }catch(Exception ex){status.setText(ex.getMessage());}
+        }catch(Exception ex){status.setText("Could not access the gallery entry. Use Recovery → Export original.");}
     }
     private void runRecovery(boolean export,Uri result){
         File target=recoveryTarget;worker.execute(()->{
-            String s;try{if(export){safe.export(target,result);s="Original exported; recovery remains available.";}else{safe.restore(target);s="Original restored and verified.";}}catch(Exception ex){s="Recovery unsuccessful. Original backup retained: "+ex.getMessage();}
+            String s;try{if(export){safe.export(target,result);s="Original exported; recovery remains available.";}else{safe.restore(target);s="Original restored and verified.";}}catch(Exception ex){s="Recovery unsuccessful. Original backup retained. "+ex.getMessage()+(export?"":"\nTry Export original.");}
             String finalS=s;runOnUiThread(()->{if(isFinishing()||isDestroyed())return;setBusy(false);cache.evictAll();refreshSelection();status.setText(finalS);new AlertDialog.Builder(this).setTitle("Recovery result").setMessage(finalS).setPositiveButton("OK",null).show();});
         });
     }

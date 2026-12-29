@@ -1,6 +1,6 @@
 # XDR Photo Converter for Android 14+
 
-Convert up to 20 local SDR JPEGs to Ultra HDR in place. The Java image processor works offline. Only the update checker and APK downloader use the network. No photos, filenames, or image metadata are sent to GitHub.
+Convert up to 20 local SDR JPEGs to Ultra HDR. The Java image processor works offline. Only the update checker and APK downloader use the network. No photos, filenames, or image metadata are sent to GitHub.
 
 ## Install and update
 
@@ -20,19 +20,19 @@ Test first with a copy of a non-HDR JPEG.
 - Alternatively, tap **Browse albums** and grant access to selected photos or the gallery. Open a folder, tap thumbnails, then choose **Done** or **Add & browse**. **Cancel** discards changes in the open folder. Use **Change access** to adjust which photos Android makes available.
 - The home screen shows only selected photos. Tap a preview marked × to remove it or use **Clear** to empty the selection. Neither action deletes files. Only local JPEGs that resolve to a specific MediaStore image can be replaced.
 - Optionally turn off automatic correction (an adaptive, conservative curve applied only when a photo appears bright and low-contrast). HDR intensity defaults to 1.5 stops.
-- Tap **Convert & replace**. Allow photo access and embedded location metadata so the app can back up the original bytes. If you choose limited access, include the photos you picked. Confirm the batch and approve Android's edit prompt.
-- Keep the app open until done. Open the same gallery entry in OPPO Photos and check the ProXDR label. Existing HDR photos are skipped; the app does not delete gallery entries or create additional entries.
-- If a conversion fails before overwrite, the gallery original remains unchanged. If a write or read-back fails, the app attempts to restore the original. If interrupted, open Recovery and restore or export the saved original. Do not uninstall while recovery is pending.
-- After an acknowledged verified conversion, the temporary original is removed. There is **no undo for a completed conversion**. Keep your own backups of important photos.
+- Tap **Convert to HDR**. Allow photo access and embedded location metadata. If you choose limited access, include the photos you picked. Existing HDR photos are skipped.
+- Choose **Save HDR copies** to keep the originals and create new JPEGs in **Pictures/XDR**. The result lists the filenames that Android assigned. Check the XDR album in OPPO Photos for the ProXDR label. The capture date can affect where a photo appears in the timeline.
+- Choose **Replace originals** to edit the same gallery entries. Confirm the replacement and approve Android's edit prompt. The app keeps the original files in **Recovery** even after successful replacement. These private backups use storage until you restore or remove them.
+- If the gallery entry disappears, select **Recovery → Export original** and choose a destination. **Restore in place** requires the existing gallery entry. Uninstalling the app deletes private backups.
 
 ## Implementation / constraints
-- The same gallery URI and display name are used; no rename or delete/reinsert. On-disk file write is not atomic; a synced private original and persistent recovery journal protect against interruption. The app verifies SHA-256 of the written bytes and verifies the backup hash before restoring.
+- Copies are written to a new pending MediaStore entry, verified, then published. The app checks the indexed size, MIME type, visibility flags and SHA-256 before reporting success. In-place edits use the original gallery URI. A synced private backup and recovery journal protect against interrupted writes.
 - Metadata encoding uses Adobe HDR gain-map XMP, Google container XMP and JPEG MPF, the structure previously tested on the Reno15. The native Android decoder must also recognise the gain map before any overwrite is attempted.
 - The app estimates a highlight gain map from SDR pixel values. It cannot reconstruct missing sensor data; it is not the proprietary OPPO capture pipeline. A newly encoded file may need the OPPO Gallery thumbnail/cache to refresh.
 - JPEG only, up to 24 MP and 100 MB per input. Higher resolution, unsupported formats, invalid or unreadable files are skipped/fail safely. A normal 3072x4096 Reno15 image is supported. Processing may consume substantial memory, so the batch is sequential.
 - JPEG is re-encoded at quality 96. Pixel resolution is retained. EXIF orientation, capture date, common camera fields and available GPS tags are copied; manufacturer-specific MakerNotes, original thumbnail, custom metadata, color profile (normalised to sRGB) and possible other fields may change or be removed. HDR encoding may increase file size.
 - MediaStore update permission and gallery behavior depend on the OS and device; actual write/restore behavior must be verified on a phone. There is no bypass of Android consent.
-- If recovery shows a record, subsequent conversions are blocked until it is resolved.
+- Interrupted replacements block further conversions until the original is restored or a verified copy is exported. Retained backups from completed edits remain available in Recovery.
 
 ## Builds and signing
 
