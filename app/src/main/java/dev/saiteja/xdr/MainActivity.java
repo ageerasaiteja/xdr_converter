@@ -142,7 +142,7 @@ public class MainActivity extends Activity {
         empty.setGravity(Gravity.CENTER);empty.setPadding(dp(28),dp(16),dp(28),dp(16));
         TextView icon=text("＋",42,GREEN,true);icon.setGravity(Gravity.CENTER);empty.addView(icon);
         TextView headline=text("No photos selected",20,INK,true);headline.setGravity(Gravity.CENTER);empty.addView(headline);
-        TextView hint=text("Choose up to 20 JPEGs from your albums or folders.",14,MUTED,false);
+        TextView hint=text("Choose up to "+LIMIT+" JPEGs from your albums or folders.",14,MUTED,false);
         hint.setGravity(Gravity.CENTER);hint.setPadding(0,dp(8),0,dp(4));empty.addView(hint);
         empty.setOnClickListener(v->openSystemPicker());
         previewArea.addView(empty,new FrameLayout.LayoutParams(-1,-1));grid.setEmptyView(empty);
@@ -412,7 +412,7 @@ public class MainActivity extends Activity {
     }
     private void confirmReplacement(){
         new AlertDialog.Builder(this).setTitle("Overwrite the selected photos?")
-            .setMessage("This edits the original files in place. If a photo disappears from your gallery, open Recovery to export the original. Backups use private storage until you remove them.")
+            .setMessage("This edits the original files in place. Recovery keeps a backup of each original. Large batches may use several GB of storage. If a photo disappears, use Recovery to export the original.")
             .setPositiveButton("Replace originals",(d,w)->{
                 prepareBatch();
                 ArrayList<Uri> uris=new ArrayList<>();

@@ -27,13 +27,14 @@ public class SelectionTest {
         check(previews.size() == 2, "cancel leaves selection alone");
         selected.replaceWith(draft);
         check(previews.equals(List.of(other)), "commit album changes to preview");
-        for (int i = 0; i < 19; i++) {
+        for (int i = 0; i < 199; i++) {
             check(selected.add(new Photo("image/" + i, i + ".jpg")) == Result.ADDED, "append across picks");
         }
-        check(selected.isFull() && selected.size() == 20, "batch capacity");
+        check(selected.isFull() && selected.size() == 200, "batch capacity");
+        check(selected.copy().photos().equals(previews), "full batch survives album draft");
         check(selected.add(folder) == Result.FULL, "limit applies across pickers");
         check(selected.remove(other) && !selected.contains(other), "remove an individual photo");
-        check(selected.add(folder) == Result.ADDED && previews.get(19) == folder, "reuse freed slot");
+        check(selected.add(folder) == Result.ADDED && previews.get(199) == folder, "reuse freed slot");
         selected.clear();
         check(previews.isEmpty() && selected.isEmpty(), "clear empties preview and conversion batch");
         System.out.println("All selection checks passed.");

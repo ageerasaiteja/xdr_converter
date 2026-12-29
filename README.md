@@ -1,6 +1,6 @@
 # XDR Photo Converter for Android 14+
 
-Convert up to 20 local SDR JPEGs to Ultra HDR. The Java image processor works offline. Only the update checker and APK downloader use the network. No photos, filenames, or image metadata are sent to GitHub.
+Convert up to 200 local SDR JPEGs to Ultra HDR. The Java image processor works offline. Only the update checker and APK downloader use the network. No photos, filenames, or image metadata are sent to GitHub.
 
 ## Install and update
 

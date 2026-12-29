@@ -6,7 +6,7 @@ import java.util.List;
 
 /** The preview list is also the ordered batch. Album dialogs work on a private copy. */
 final class PhotoSelection {
-    static final int LIMIT = 20;
+    static final int LIMIT = 200;
 
     // A document grant can differ from the volume-specific image URI used for edits.
     record Photo(String imageUri, String name, String previewUri) {
